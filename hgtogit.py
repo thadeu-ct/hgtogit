@@ -3,6 +3,8 @@ import subprocess
 import json
 import shutil
 import stat
+import re
+import sys
 
 # ==============================================================
 # 1. INITIAL CONFIGURATION, PATHS, AND GLOBAL DATA STRUCTURES
@@ -43,6 +45,14 @@ SAVE_SUBSTATES_FILE = "last_substates_save.json"
 # Default commit range (0 = start from scratch; None = process all commits)
 START_COMMIT_IDX = 0
 END_COMMIT_IDX = None
+
+# Mercurial date template used for commit dates. "isodatesec" keeps the seconds;
+# the old "isodate" dropped them (use it only to reproduce an older migration).
+HG_DATE_FORMAT = "isodatesec"
+
+# Git branch namespaces used to keep Mercurial heads reachable at the end.
+BRANCH_REF_PREFIX = "hg/branch"
+BOOKMARK_REF_PREFIX = "hg/bookmark"
 
 # Global mapping: Mercurial node hash -> Git commit hash
 HG_TO_GIT = {}
@@ -138,7 +148,7 @@ def hg_log():
     log_report("Extracting Mercurial history...")
     
     sep = "|||SEP|||"
-    log_format = f"{{rev}}{sep}{{node}}{sep}{{author|person}}{sep}{{author|email}}{sep}{{date|isodate}}{sep}{{p1node}}{sep}{{p2node}}{sep}{{desc|strip}}"
+    log_format = f"{{rev}}{sep}{{node}}{sep}{{author|person}}{sep}{{author|email}}{sep}{{date|{HG_DATE_FORMAT}}}{sep}{{p1node}}{sep}{{p2node}}{sep}{{branch}}{sep}{{desc|strip}}"
     
     out = run(["hg", "log", "-T", f"{log_format}\\n;;;END;;;\\n"], cwd=REPO_HG)
     
@@ -150,9 +160,9 @@ def hg_log():
         if not commit_raw:
             continue
             
-        parts = commit_raw.split(sep, 7)
-        if len(parts) == 8:
-            rev, node, author, email, date, p1node, p2node, message = parts
+        parts = commit_raw.split(sep, 8)
+        if len(parts) == 9:
+            rev, node, author, email, date, p1node, p2node, branch, message = parts
             
             message = message.replace("&lt;", "<").replace("&gt;", ">")
             
@@ -164,6 +174,7 @@ def hg_log():
                 "date": date.strip(),
                 "p1node": p1node.strip(),
                 "p2node": p2node.strip(),
+                "branch": branch.strip(),
                 "message": message.strip()
             })
             
@@ -191,12 +202,20 @@ def remove_readonly(func, path, _excinfo):
     os.chmod(path, stat.S_IWRITE)
     func(path)
 
+def rmtree_force(path):
+    """ shutil.rmtree that also removes read-only files. `onexc` only exists on
+    Python 3.12+; older versions use the equivalent `onerror`. """
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=remove_readonly)
+    else:
+        shutil.rmtree(path, onerror=remove_readonly)
+
 def clean_and_init_git():
     """ Delete the destination Git repository directory and initialize a clean repository. """
     log_report("\n--- INITIALIZING GIT REPOSITORY ---")
     
     if os.path.exists(REPO_GIT):
-        shutil.rmtree(REPO_GIT, onexc=remove_readonly)
+        rmtree_force(REPO_GIT)
         
     os.makedirs(REPO_GIT, exist_ok=True)
     run(["git", "init"], cwd=REPO_GIT)
@@ -210,7 +229,7 @@ def hg_checkout(rev):
     for sub in SUBREPOS.keys():
         sub_path = os.path.join(REPO_HG, sub)
         if os.path.exists(sub_path):
-            shutil.rmtree(sub_path, onexc=remove_readonly)
+            rmtree_force(sub_path)
             
     cmd = ["hg", "update", "-C", rev]
     result = subprocess.run(cmd, cwd=REPO_HG, capture_output=True, text=True, shell=False)
@@ -353,6 +372,123 @@ def git_commit(author, email, date, message):
 
 
 # ====================================================
+# 6b. KEEPING EVERY MERCURIAL HEAD REACHABLE IN GIT
+# ====================================================
+# Git only keeps a commit alive if a branch or tag leads to it. The replay loop
+# creates every commit, but only `main` used to be written at the end, so commits
+# on heads that were never merged became unreachable (and `git gc` could delete them).
+
+_INVALID_REF_CHARS = re.compile(r'[\x00-\x20\x7f~^:?*\[\\]')
+
+def sanitize_ref_name(name):
+    """ Turn a Mercurial branch/bookmark name into something Git accepts in a ref name. """
+    name = _INVALID_REF_CHARS.sub("_", name)
+    name = name.replace("..", "_").replace("@{", "_")
+    name = re.sub(r"/{2,}", "/", name)
+    parts = []
+    for part in name.split("/"):
+        part = part.strip(".")
+        if part.endswith(".lock"):
+            part = part[:-5] + "_lock"
+        if part:
+            parts.append(part)
+    return "/".join(parts)
+
+def is_valid_ref(ref):
+    """ Ask Git itself whether a full ref name is valid. """
+    result = subprocess.run(["git", "check-ref-format", ref], cwd=REPO_GIT,
+                            capture_output=True, text=True, shell=False)
+    return result.returncode == 0
+
+def ref_conflicts(ref, used):
+    """ True if `ref` equals, contains or sits inside an already used ref.
+    Compared case-insensitively because Windows/macOS file systems are. """
+    ref = ref.casefold()
+    return any(u == ref or u.startswith(ref + "/") or ref.startswith(u + "/") for u in used)
+
+def allocate_ref(prefix, name, rev, used):
+    """ Choose a valid, non-conflicting ref name: prefix/name, then prefix/name-rev,
+    then prefix/rev-N as a last resort. """
+    base = sanitize_ref_name(name)
+    candidates = []
+    if base:
+        candidates += [f"{prefix}/{base}", f"{prefix}/{base}-{rev}"]
+    candidates.append(f"{prefix}/rev-{rev}")
+    counter = 2
+    while True:
+        for cand in candidates:
+            ref = "refs/heads/" + cand
+            if is_valid_ref(ref) and not ref_conflicts(ref, used):
+                used.add(ref.casefold())
+                return ref
+        candidates = [f"{prefix}/rev-{rev}-{counter}"]
+        counter += 1
+
+def find_heads(processed):
+    """ Commits that have no child among the processed commits (topological heads).
+    Computed from the parent links, so closed branches and several heads on one
+    branch are included automatically. """
+    parents = set()
+    for c in processed:
+        for p in (c["p1node"], c["p2node"]):
+            if is_valid_parent(p):
+                parents.add(p)
+    return [c for c in processed if c["node"] not in parents]
+
+def hg_bookmarks():
+    """ Return [(name, node)] for the Mercurial bookmarks. """
+    sep = "|||SEP|||"
+    out = run(["hg", "bookmarks", "-T", f"{{bookmark}}{sep}{{node}}\\n"], cwd=REPO_HG)
+    result = []
+    for line in out.splitlines():
+        if sep in line:
+            name, node = line.split(sep, 1)
+            result.append((name, node.strip()))
+    return result
+
+def finalize_branches(processed):
+    """ Point `main` at the tip of Mercurial's `default` branch and create one Git
+    branch for every other head and bookmark. """
+    if not processed:
+        run(["git", "checkout", "-B", "main"], cwd=REPO_GIT)
+        return
+
+    heads = find_heads(processed)
+    # `main` = newest commit of Mercurial's `default` branch. It is not necessarily a
+    # head: a branch that started from it and was never merged makes it a parent.
+    default_commits = [c for c in processed if c["branch"] == "default"]
+    # No `default` branch: keep the old behaviour (last processed commit).
+    main_head = max(default_commits, key=lambda c: int(c["rev"])) if default_commits else processed[-1]
+
+    print("Creating and pointing to 'main' branch...")
+    run(["git", "checkout", "-f", "-B", "main", HG_TO_GIT[main_head["node"]]], cwd=REPO_GIT)
+    log_report(f"main -> Hg rev {main_head['rev']} (branch '{main_head['branch']}')")
+
+    # Start clean so a re-run does not leave stale hg/* branches behind.
+    old = run(["git", "for-each-ref", "--format=%(refname)", "refs/heads/hg/"], cwd=REPO_GIT)
+    for ref in old.splitlines():
+        run(["git", "update-ref", "-d", ref], cwd=REPO_GIT)
+
+    used = set()
+    # Newest heads first, so the newest head keeps the plain branch name.
+    for h in sorted(heads, key=lambda h: int(h["rev"]), reverse=True):
+        if h["node"] == main_head["node"]:
+            continue
+        ref = allocate_ref(BRANCH_REF_PREFIX, h["branch"], h["rev"], used)
+        run(["git", "update-ref", ref, HG_TO_GIT[h["node"]]], cwd=REPO_GIT)
+        log_report(f"{ref} -> Hg rev {h['rev']} (branch '{h['branch']}')")
+
+    rev_of = {c["node"]: c["rev"] for c in processed}
+    for name, node in hg_bookmarks():
+        if node not in HG_TO_GIT or node not in rev_of:
+            log_report(f"  [!] Bookmark '{name}' points to a revision that was not processed. Skipped.")
+            continue
+        ref = allocate_ref(BOOKMARK_REF_PREFIX, name, rev_of[node], used)
+        run(["git", "update-ref", ref, HG_TO_GIT[node]], cwd=REPO_GIT)
+        log_report(f"{ref} -> Hg rev {rev_of[node]} (bookmark '{name}')")
+
+
+# ====================================================
 # 7. MAIN REPLAY LOOP AND STATE PERSISTENCE
 # ====================================================
 
@@ -423,8 +559,7 @@ def main(start_idx=START_COMMIT_IDX, end_idx=END_COMMIT_IDX):
     print("\n--- FINALIZING MIGRATION ---")
     log_report("--- FINALIZING MIGRATION ---")
     
-    print("Creating and pointing to 'main' branch...")
-    run(["git", "checkout", "-B", "main"], cwd=REPO_GIT)
+    finalize_branches(commit_list[:limit_idx])
     
     print("Initializing and synchronizing final submodules...")
     run(["git", "submodule", "update", "--init", "--recursive"], cwd=REPO_GIT)
